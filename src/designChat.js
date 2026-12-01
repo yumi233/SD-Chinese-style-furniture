@@ -159,6 +159,7 @@ class DesignChat {
       const id = this.index().get(user.id);
       record = id ? this.load(id) : null;
     }
+    const workContextId = this.singleConversation && typeof body.workContextId === "string" && REQUEST_ID.test(body.workContextId) ? body.workContextId : null;
     const { parentContext, parentImage } = resolveParentContext(body, user, options.historyStore);
     const incomingRef = resolveIncomingReference(body, user, options.tasks);
     if (this.activeUsers.has(user.id)) throw clientError(429, "上一条消息还在回复，请稍候");
@@ -189,6 +190,16 @@ class DesignChat {
         const { runtimeSessionRef } = await this.runtime.startSession();
         const at = new Date(now).toISOString();
         record = { schemaVersion: 1, id: randomUUID(), ownerId: user.id, runtimeSessionRef, title: deriveTitle(text), createdAt: at, updatedAt: at, messages: [] };
+        if (workContextId) record.workContextId = workContextId;
+      } else if (workContextId && record.workContextId !== workContextId) {
+        // The guest trial keeps one record and its message count across works.
+        const { runtimeSessionRef } = await this.runtime.startSession();
+        record.runtimeSessionRef = runtimeSessionRef;
+        record.workContextId = workContextId;
+        record.workMessageStart = record.messages.length;
+        record.title = deriveTitle(text);
+        record.parentContext = record.editedBrief = record.briefEdits = null;
+        record.reference = null;
       }
       if (!record.title) record.title = deriveTitle(text);
       if (parentContext) record.parentContext = parentContext;
@@ -207,7 +218,7 @@ class DesignChat {
       if (storedRef) attachments.push({ bytes: storedRef.bytes, mimeType: storedRef.mimeType, role: "reference", title: storedRef.name || "参考图" });
       let retrieval = designReferences(text);
       if (!retrieval.matches.length && /^(?:再|改为|保持|换成|收细|沿用|make it|keep it)/i.test(text)) {
-        const previous = [...record.messages].reverse().find(item => item.role === "user" && designReferences(item.text).matches.length);
+        const previous = record.messages.slice(record.workMessageStart || 0).reverse().find(item => item.role === "user" && designReferences(item.text).matches.length);
         if (previous) retrieval = designReferences(previous.text + "，" + text);
       }
       const runtimeText = buildRuntimePrompt(text, {
@@ -309,7 +320,7 @@ class DesignChat {
       createdAt: record.createdAt,
       updatedAt: record.updatedAt,
       pending,
-      messages,
+      messages: messages.slice(record.workMessageStart || 0),
       brief: this.currentBrief(record),
       parentContext: record.parentContext || null,
       reference: record.reference ? { name: record.reference.name, mimeType: record.reference.mimeType, source: record.reference.source } : null,
@@ -319,7 +330,7 @@ class DesignChat {
 
   currentBrief(record) {
     if (record.editedBrief) return record.editedBrief;
-    const last = [...record.messages].reverse().find(message => message.role === "assistant" && message.brief);
+    const last = record.messages.slice(record.workMessageStart || 0).reverse().find(message => message.role === "assistant" && message.brief);
     return last?.brief || null;
   }
 

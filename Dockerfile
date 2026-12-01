@@ -1,7 +1,7 @@
 FROM node:20-bookworm-slim AS codex-tools
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates \
     && rm -rf /var/lib/apt/lists/* \
-    && npm install --global @openai/codex@0.159.2 && codex --version && npm cache clean --force
+    && npm install --global @openai/codex@0.172.0 && codex --version && npm cache clean --force
 
 FROM node:20-bookworm-slim AS production
 

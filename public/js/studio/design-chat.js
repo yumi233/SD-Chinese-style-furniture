@@ -27,6 +27,7 @@ export function initDesignChat({
   let user = null, enabled = false, session = null, sending = false, pollTimer, epoch = 0, entryAllowed = true;
   let draft = null, streamingText = "", editingBrief = false, savingBrief = false;
   let pendingRef = null, refCleared = false, conversations = [], historyOpen = false;
+  let guestContextId = null;
   const base = () => user ? "/design-chat" : "/guest/design-chat";
   const active = () => Boolean(user) || guest;
 
@@ -89,7 +90,7 @@ export function initDesignChat({
 
   function renderContextBadge() {
     const badge = el("designChatContext");
-    const selected = getSelectedVersion?.() || session?.parentContext || null;
+    const selected = getSelectedVersion();
     if (!selected) {
       badge.hidden = true;
       badge.textContent = "";
@@ -99,6 +100,13 @@ export function initDesignChat({
     const title = selected.title ? ` · ${selected.title}` : "";
     badge.textContent = `${uiCopy("基于")} ${label}${title}`.trim();
     badge.hidden = false;
+  }
+
+  function usableBrief() {
+    const parent = session?.parentContext;
+    const selected = getSelectedVersion();
+    if (parent && (parent.parentId !== selected?.parentId || parent.parentImageIndex !== selected.parentImageIndex)) return null;
+    return session?.brief;
   }
 
   function renderReferenceBar() {
@@ -214,8 +222,9 @@ export function initDesignChat({
     el("designChatAttachRef").disabled = busy || !enabled;
     el("designChatRemoveRef").disabled = busy;
     el("designChatUseComposerRef").disabled = busy;
-    el("designChatApply").hidden = !brief || busy || editingBrief;
-    el("designChatGenerate").hidden = !brief || busy || editingBrief;
+    const briefApplies = Boolean(usableBrief());
+    el("designChatApply").hidden = !briefApplies || busy || editingBrief;
+    el("designChatGenerate").hidden = !briefApplies || busy || editingBrief;
     el("designChatSend").dataset.variant = brief && !busy ? "secondary" : "primary";
     el("designChatSend").textContent = uiCopy(busy && session?.id ? "停止" : "发送");
     el("designChatSend").dataset.busy = String(busy);
@@ -260,14 +269,14 @@ export function initDesignChat({
     }
   }
 
-  async function load(stamp) {
+  async function load(stamp, { resume = true } = {}) {
     try {
       const result = await call(base());
       if (stamp !== epoch) return;
       enabled = Boolean(result.enabled);
       conversations = Array.isArray(result.conversations) ? result.conversations : [];
       alert(result.enabled && !result.available ? result.message : "", true);
-      adopt(result.session);
+      adopt(resume ? result.session : null);
     } catch {
       if (stamp !== epoch) return;
       enabled = false;
@@ -347,7 +356,8 @@ export function initDesignChat({
 
   function buildSendPayload(text) {
     const payload = { text, requestId: crypto.randomUUID(), ...(session?.id ? { sessionId: session.id } : {}) };
-    const selected = getSelectedVersion?.();
+    if (guestContextId) payload.workContextId = guestContextId;
+    const selected = getSelectedVersion();
     if (selected?.parentId) {
       payload.parentId = selected.parentId;
       payload.parentImageIndex = selected.parentImageIndex ?? 0;
@@ -416,6 +426,7 @@ export function initDesignChat({
       alert(studioCopy("brief.invalid"));
       return;
     }
+    const stamp = epoch;
     try {
       const dataUrl = await new Promise((resolve, reject) => {
         const reader = new FileReader();
@@ -426,13 +437,14 @@ export function initDesignChat({
       const img = new Image();
       img.src = dataUrl;
       await img.decode();
+      if (stamp !== epoch) return;
       if (img.naturalWidth * img.naturalHeight > 16000000) throw new Error();
       pendingRef = { dataUrl, previewSrc: dataUrl, name: file.name, source: "chat" };
       refCleared = false;
       alert("");
       render();
     } catch {
-      alert(studioCopy("brief.invalid"));
+      if (stamp === epoch) alert(studioCopy("brief.invalid"));
     } finally {
       el("designChatRefFile").value = "";
     }
@@ -459,6 +471,7 @@ export function initDesignChat({
 
   async function saveBriefEdits() {
     if (!session?.id || savingBrief) return;
+    const stamp = epoch;
     savingBrief = true;
     render();
     try {
@@ -469,15 +482,25 @@ export function initDesignChat({
         structure: el("briefEditStructure").value,
         style: el("briefEditStyle").value,
       }, "PATCH");
+      if (stamp !== epoch) return;
       editingBrief = false;
       alert("");
       adopt(result.session);
     } catch (error) {
-      alert(error.message || "保存失败");
+      if (stamp === epoch) alert(error.message || "保存失败");
     } finally {
-      savingBrief = false;
-      render();
+      if (stamp === epoch) {
+        savingBrief = false;
+        render();
+      }
     }
+  }
+
+  function resetConversation() {
+    epoch += 1; clearTimeout(pollTimer);
+    session = null; sending = false; draft = null; streamingText = "";
+    pendingRef = null; refCleared = false; editingBrief = false; savingBrief = false; historyOpen = false;
+    input.value = ""; alert("");
   }
 
   el("designChatForm").addEventListener("submit", event => {
@@ -488,7 +511,7 @@ export function initDesignChat({
     if (event.key === "Enter" && (event.metaKey || event.ctrlKey)) { event.preventDefault(); el("designChatForm").requestSubmit(); }
   });
   el("designChatNew").addEventListener("click", () => {
-    epoch += 1; clearTimeout(pollTimer); session = null; draft = null; streamingText = ""; pendingRef = null; refCleared = false; editingBrief = false; historyOpen = false; alert(""); render(); input.focus();
+    resetConversation(); render(); input.focus();
   });
   el("designChatEditBrief").addEventListener("click", () => void openBriefEditor());
   el("designChatCancelBrief").addEventListener("click", () => { editingBrief = false; render(); });
@@ -504,13 +527,16 @@ export function initDesignChat({
   });
   el("designChatRemoveRef").addEventListener("click", async () => {
     pendingRef = null;
+    const stamp = epoch;
     if (session?.id && session.reference) {
       try {
         const result = await call(`${base()}/${encodeURIComponent(session.id)}/reference`, undefined, "DELETE");
+        if (stamp !== epoch) return;
         refCleared = false;
         adopt(result.session);
         return;
       } catch {
+        if (stamp !== epoch) return;
         refCleared = true;
       }
     }
@@ -522,17 +548,19 @@ export function initDesignChat({
     if (historyOpen) void refreshConversations(epoch);
   });
   el("designChatHistoryList").addEventListener("click", async event => {
+    const stamp = epoch;
     const delBtn = event.target.closest("[data-chat-delete]");
     if (delBtn) {
       const id = delBtn.dataset.chatDelete;
       try {
         await call(`${base()}/${encodeURIComponent(id)}`, undefined, "DELETE");
+        if (stamp !== epoch) return;
         conversations = conversations.filter(item => item.id !== id);
         if (session?.id === id) {
           session = null; pendingRef = null; refCleared = false; editingBrief = false;
           if (conversations.length) {
             const next = await call(`${base()}/${encodeURIComponent(conversations[0].id)}`);
-            adopt(next.session);
+            if (stamp === epoch) adopt(next.session);
           } else {
             render();
           }
@@ -540,7 +568,7 @@ export function initDesignChat({
           renderHistoryList();
         }
       } catch (error) {
-        alert(error.message || "删除失败");
+        if (stamp === epoch) alert(error.message || "删除失败");
       }
       return;
     }
@@ -549,28 +577,35 @@ export function initDesignChat({
       const id = openBtn.dataset.chatOpen;
       try {
         const result = await call(`${base()}/${encodeURIComponent(id)}`);
+        if (stamp !== epoch) return;
         historyOpen = false; pendingRef = null; refCleared = false;
         adopt(result.session);
       } catch (error) {
-        alert(error.message || "无法打开该对话");
+        if (stamp === epoch) alert(error.message || "无法打开该对话");
       }
     }
   });
   // Focus moves to the composer after the dialog has returned focus to its opener.
   function closeInto(brief) {
     const ref = currentChatReferenceForComposer();
-    modal.addEventListener("close", () => onApply(brief, { chatReference: ref }), { once: true });
+    const stamp = epoch;
+    modal.addEventListener("close", () => {
+      if (stamp === epoch) onApply(brief, { chatReference: ref });
+    }, { once: true });
     modal.close();
   }
-  el("designChatApply").addEventListener("click", () => { if (session?.brief) closeInto(session.brief); });
+  el("designChatApply").addEventListener("click", () => { const brief = usableBrief(); if (brief) closeInto(brief); });
   el("designChatGenerate").addEventListener("click", async () => {
-    if (!session?.brief || !onGenerate) return;
-    const result = await onGenerate(session.brief, { chatReference: currentChatReferenceForComposer() });
+    const brief = usableBrief();
+    if (!brief || !onGenerate) return;
+    const stamp = epoch;
+    const result = await onGenerate(brief, { chatReference: currentChatReferenceForComposer() });
+    if (stamp !== epoch) return;
     if (!result?.ok) {
       alert(result?.message || "暂时无法生成");
       return;
     }
-    modal.addEventListener("close", () => result.start?.(), { once: true });
+    modal.addEventListener("close", () => { if (stamp === epoch) result.start?.(); }, { once: true });
     modal.close();
   });
   el("designChatDirect").addEventListener("click", () => closeInto(null));
@@ -589,11 +624,18 @@ export function initDesignChat({
 
   return {
     setUser(next) {
-      epoch += 1; clearTimeout(pollTimer);
-      user = next; enabled = false; session = null; sending = false; draft = null; streamingText = ""; pendingRef = null; refCleared = false; editingBrief = false; conversations = []; historyOpen = false; input.value = ""; alert("");
+      resetConversation();
+      user = next; enabled = false; conversations = []; guestContextId = null;
       if (modal.open) modal.close();
       updateEntry();
       if (active()) void load(epoch);
+    },
+    resetWork() {
+      resetConversation();
+      guestContextId = guest && !user ? crypto.randomUUID() : null;
+      if (modal.open) modal.close();
+      render();
+      if (!enabled && active()) void load(epoch, { resume: false });
     },
     setEntryAllowed(allowed) {
       entryAllowed = allowed;

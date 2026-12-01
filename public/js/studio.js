@@ -120,7 +120,7 @@ function applyBrief(brief, { focus = true, chatReference = null } = {}) {
   if (brief) {
     $("promptInput").value = brief.prompt.slice(0, 1000);
     setStyle(brief.style); $("styleSelect").dispatchEvent(new Event("change", { bubbles: true }));
-    if (brief.constraints.length) $("constraintsInput").value = brief.constraints.join("；").slice(0, 1000);
+    $("constraintsInput").value = brief.constraints.join("；").slice(0, 1000);
     $("promptInput").dispatchEvent(new Event("input", { bubbles: true }));
   }
   if (chatReference?.dataUrl && !composerInputs.attachment()) {
@@ -173,7 +173,7 @@ const session = initSession({ request, notify, onConfigSaved: () => { modelResul
   epoch += 1; abort.abort(); abort = new AbortController();
   clearTimeout(pollTimer); pollBusy = false; historyRevision += 1;
   retryError = null; quota = null; modelResults.clear(); clearTimeout(quotaTimer);
-  if (user?.id !== currentUser?.id) { setStyle(); composerInputs.clear(); }
+  if (user?.id !== currentUser?.id) { setStyle(); composerInputs.clear(); $("constraintsInput").value = ""; }
   currentUser = user; records = []; nodes = []; selectedKey = null; activeRoot = null; task = null; submitting = false; uncertainRequest = null;
   memory = []; renderSignature = ""; regionCleanup?.(); regionCleanup = null;
   notify(""); $("historyFilterInput").value = "";
@@ -797,8 +797,13 @@ $("zoomReset").addEventListener("click", () => canvas.center(centerPosition(sele
 function newWork() {
   if (ACTIVE.has(task?.status) || submitting || uncertainRequest) return;
   composerInputs.clear(); clearCompare(); syncReview(false); task = null; activeRoot = "new"; selectedKey = null; memory = []; storeTask(null);
+  resetWorkDesign();
   setStyle();
   $("workTitle").value = ""; $("promptInput").value = ""; renderMemory(); render();
+}
+function resetWorkDesign() {
+  $("constraintsInput").value = "";
+  designChat?.resetWork();
 }
 $("newWorkButton").addEventListener("click", newWork);
 $("mobileNewWorkButton").addEventListener("click", () => { newWork(); $("settingsModal").close(); });
@@ -813,6 +818,7 @@ $("historyGrid").addEventListener("click", async event => {
   if (!action || !id) return;
   if (action === "open") {
     if (ACTIVE.has(task?.status)) return notify("任务进行中，完成后可切换作品");
+    if (!familyRecords(records, activeRoot).some(record => record.id === id)) resetWorkDesign();
     composerInputs.clear(); clearCompare(); syncReview(false); activeRoot = id; task = null; render(); const node = nodes.find(item => item.historyId === id); selectNode(node?.key, true);
     setStyle(records.find(record => record.id === id)?.style);
     $("workTitle").value = recordTitle(node?.record); loadWorkMeta(); $("historyModal").close(); return;

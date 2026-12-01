@@ -152,6 +152,147 @@ test("design chat fills the composer on desktop Chromium and iPhone WebKit", { s
   }
 });
 
+test("work switches isolate design briefs while edits keep the selected second parent image", { skip: !enabled, timeout: 60000 }, async () => {
+  const { chromium } = require(process.env.V3_QA_PLAYWRIGHT);
+  const chair = { ...BRIEF, prompt: "将钢管扶手椅的木扶手收薄", constraints: ["保留编织座面", "保留弧形支撑"] };
+  const desk = "设计没有座面的白蜡木书桌";
+  const requests = [];
+  let releaseOldReply;
+  const oldReply = new Promise(resolve => { releaseOldReply = resolve; });
+  const runtime = {
+    async status() { return { available: true }; },
+    async startSession() { return { runtimeSessionRef: `ms-${String(requests.length).padStart(36, "0")}` }; },
+    async sendMessage(input) {
+      requests.push(input);
+      if (requests.length === 4) await oldReply;
+      if (requests.length === 5) {
+        return { text: JSON.stringify({ reply: "书桌放在哪里？", ready: false, brief: null }) };
+      }
+      const brief = requests.length === 2 ? { ...chair, constraints: [] } : chair;
+      return { text: JSON.stringify({ reply: "已整理要求。", ready: true, brief }) };
+    },
+    readResult: parseDesignResult,
+    cancel() { return false; },
+  };
+  const fixture = await startFixture({ designChatRuntime: runtime });
+  const browser = await chromium.launch({ headless: true, executablePath: process.env.V3_QA_CHROMIUM });
+  try {
+    const context = await browser.newContext({ viewport: { width: 1440, height: 900 }, locale: "zh-CN" });
+    await context.route(/^https?:/, route => new URL(route.request().url()).origin === fixture.base ? route.continue() : route.abort("blockedbyclient"));
+    const response = await context.request.post(fixture.base + "/api/v1/auth/register", {
+      headers: { Origin: fixture.base },
+      data: { displayName: "Work scope", email: "work-scope@example.com", password: "safe-pass-8" },
+    });
+    assert.equal(response.status(), 201);
+    const { user } = await response.json();
+    const png = fs.readFileSync(path.join(__dirname, "../public/assets/brand/musheng-icon-64.png"));
+    const image = { url: `data:image/png;base64,${png.toString("base64")}` };
+    const { record } = await fixture.historyStore.saveAgent({ originalPrompt: "钢管扶手椅" }, {
+      rounds: [{ round: 1, image }, { round: 2, image }],
+    }, { ownerId: user.id });
+    const page = await context.newPage();
+    page.setDefaultTimeout(8000);
+    const payloads = [];
+    await page.route("**/api/v1/generation-tasks", async route => {
+      if (route.request().method() !== "POST") return route.continue();
+      payloads.push(route.request().postDataJSON());
+      // Inspect the real composer payload without changing the selected version.
+      await route.fulfill({ status: 400, json: { ok: false, message: "fixture" } });
+    });
+    await page.goto(fixture.base + "/studio");
+    await page.waitForFunction(() => document.querySelector("#selectionLabel").textContent.includes("v2"));
+    const constraints = page.locator("#constraintsInput");
+    const prompt = page.locator("#promptInput");
+    const chat = page.locator("#designChatModal");
+    const badge = page.locator("#designChatContext");
+    const openChat = () => page.locator("#designChatButton").click();
+    const send = async text => {
+      await page.locator("#designChatInput").fill(text);
+      await page.locator("#designChatSend").click();
+      await page.waitForFunction(() => document.querySelector("#designChatSend").dataset.busy === "false");
+    };
+    const apply = async () => {
+      await page.locator("#designChatApply").click();
+      await page.waitForFunction(() => document.activeElement.id === "promptInput");
+    };
+    const generate = async selector => {
+      const result = page.waitForResponse(res => res.url().endsWith("/generation-tasks") && res.request().method() === "POST");
+      await page.locator(selector).click();
+      await result;
+      await page.locator("#toast").filter({ hasText: "fixture" }).waitFor();
+    };
+
+    await openChat();
+    assert.match(await badge.innerText(), /v2 · 钢管扶手椅/);
+    await send("基于第二张图改薄扶手");
+    assert.deepEqual(requests[0].context.parentContext, {
+      parentId: record.id, parentImageIndex: 1, version: 2, title: "钢管扶手椅",
+    });
+    assert.equal(requests[0].attachments[0].role, "parent");
+    await apply();
+    assert.equal(await constraints.inputValue(), chair.constraints.join("；"));
+    await prompt.fill("同一件椅子的扶手再收薄");
+    await generate("#generateButton");
+    assert.match(payloads[0].originalPrompt, /同一件椅子的扶手再收薄\n保留编织座面；保留弧形支撑$/);
+    assert.equal(payloads[0].parentId, record.id);
+    assert.equal(payloads[0].parentImageIndex, 1);
+    await openChat();
+    assert.match(await badge.innerText(), /v2 · 钢管扶手椅/);
+    await generate("#designChatGenerate");
+    assert.equal(payloads[1].parentId, record.id);
+    assert.equal(payloads[1].parentImageIndex, 1);
+
+    await openChat();
+    await send("整理成无额外约束的简报");
+    await apply();
+    assert.equal(await constraints.inputValue(), "");
+    await openChat();
+    await send("再次加上椅子约束");
+    await apply();
+    assert.equal(await constraints.inputValue(), chair.constraints.join("；"));
+
+    await openChat();
+    await page.locator("#designChatInput").fill("暂等旧回复");
+    await page.locator("#designChatSend").click();
+    await page.locator(".design-chat-message[aria-busy=true]").waitFor();
+    await chat.locator("[data-close-dialog]").click();
+    await page.locator("#newWorkButton").click();
+    assert.equal(await constraints.inputValue(), "");
+    await prompt.fill(desk);
+    await generate("#generateButton");
+    assert.equal(payloads[2].originalPrompt, desk);
+    assert.equal(payloads[2].parentId, undefined);
+    assert.equal(payloads[2].parentImageIndex, undefined);
+    releaseOldReply();
+    await page.waitForFunction(async () => {
+      const { session } = await (await fetch("/api/v1/design-chat")).json();
+      return !session.pending && session.messages.at(-2)?.text === "暂等旧回复";
+    });
+
+    await openChat();
+    assert.equal(await badge.isHidden(), true);
+    assert.equal(await page.locator("#designChatApply").isHidden(), true);
+    assert.equal(await page.locator("#designChatGenerate").isHidden(), true);
+    await send(desk);
+    await page.locator(".design-chat-message").filter({ hasText: "书桌放在哪里？" }).waitFor();
+    assert.equal(requests[4].context, undefined);
+    assert.equal(requests[4].attachments, undefined);
+    assert.notEqual(requests[4].runtimeSessionRef, requests[0].runtimeSessionRef);
+    assert.equal(await page.locator("#designChatGenerate").isHidden(), true);
+    await page.locator("#designChatHistoryBtn").click();
+    await page.locator("[data-chat-open]").filter({ hasText: "基于第二张图改薄扶手" }).click();
+    await page.locator("#designChatBriefPrompt").filter({ hasText: chair.prompt }).waitFor();
+    assert.equal(await badge.isHidden(), true);
+    assert.equal(await page.locator("#designChatApply").isHidden(), true);
+    assert.equal(await page.locator("#designChatGenerate").isHidden(), true);
+    assert.equal(fixture.calls.filter(call => call.url.startsWith("/v1/images")).length, 0);
+  } finally {
+    releaseOldReply();
+    await browser.close();
+    await fixture.close();
+  }
+});
+
 test("a guest chats, fills the composer and generates one image without an account", { skip: !enabled, timeout: 300000 }, async () => {
   const { chromium, webkit, devices } = require(process.env.V3_QA_PLAYWRIGHT);
   const out = process.env.V3_QA_OUTPUT;

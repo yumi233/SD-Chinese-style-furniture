@@ -383,6 +383,27 @@ test("guest limits: two messages a minute, six in all, and a cap shared by every
   assert.equal((await shared.call("POST", "/guest/design-chat/messages", { body: { text: "hi" } })).status, 429, "a fresh cookie does not reset the shared cap");
 });
 
+test("a guest can start a new work without inheriting its old brief or resetting the trial count", async t => {
+  const runtime = fakeRuntime();
+  runtime.replies.push(READY);
+  const chat = new DesignChat({ runtime, rootDir: tempDir(t, "musheng-guest-work-"), singleConversation: true, maxMessages: 3 });
+  const owner = { id: "guest-a" };
+  const chair = await chat.send(owner, { text: "做一把圈椅" });
+  assert.deepEqual(chair.brief, BRIEF);
+  const workContextId = "guest-desk-work";
+  const desk = await chat.send(owner, { text: "做一张白蜡木书桌", workContextId });
+  assert.equal(desk.id, chair.id);
+  assert.equal(desk.brief, null);
+  assert.equal(desk.messages.length, 2);
+  assert.equal(desk.remaining, 1);
+  assert.notEqual(runtime.sent[1].runtimeSessionRef, runtime.sent[0].runtimeSessionRef);
+  const followUp = await chat.send(owner, { text: "放在书房", sessionId: desk.id, workContextId });
+  assert.equal(followUp.messages.length, 4);
+  assert.equal(followUp.remaining, 0);
+  assert.equal(runtime.sent[2].runtimeSessionRef, runtime.sent[1].runtimeSessionRef);
+  await assert.rejects(chat.send(owner, { text: "做一张茶几", workContextId: "guest-tea-work" }), { statusCode: 409 });
+});
+
 test("expired guest conversations disappear and are swept with their Pi sessions", async t => {
   const root = tempDir(t, "musheng-guest-");
   let clock = Date.now();
